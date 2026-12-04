@@ -1,0 +1,44 @@
+name: Nightly Full Build
+
+# The nightly adds what a per-pull-request gate skips: the race detector, which
+# costs minutes rather than seconds. Free minutes make it affordable here.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  full_build:
+    name: Full Go Build, Vet, and Race Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            screentime/go.sum
+
+      - name: Build all packages
+        run: go build ./...
+
+      - name: Run go vet
+        run: |
+          go vet ./...
+          (cd screentime && go vet ./...)
+
+      - name: Run tests with the race detector (uncached)
+        run: |
+          go test -count=1 -race ./...
+          (cd screentime && go test -count=1 -race ./...)

@@ -1,0 +1,7 @@
+# Paths that are never merged automatically, in gitignore syntax relative to the
+# repository root: `/critical` protects that directory and everything under it
+# (`/critical/**` is not needed); `*`, `**` and `!` work as in .gitignore.
+#
+# This file always needs a person: the auto-merge job protects it whether or not
+# it is listed below, and reads these rules from the branch being merged into,
+# never from the pull request's own branch.

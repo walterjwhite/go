@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# git pre-commit hook: the cheap checks that only need the staged files.
+# Anything slower belongs in pre-push (scripts/ci-local.sh full), which is the
+# local stand-in for this repository's CI jobs.
+#
+# Installed by ../install-githooks.sh, which sets core.hooksPath; this file is
+# tracked in every repository, so a clone keeps it and the installer only has
+# to point git at it.
+#
+#   git commit --no-verify    skip it once
+#   SKIP_LOCAL_CHECKS=1       skip it once
+set -euo pipefail
+
+if [ "${SKIP_LOCAL_CHECKS:-0}" = 1 ]; then
+  echo "pre-commit: skipped (SKIP_LOCAL_CHECKS=1)"
+  exit 0
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+mapfile -d '' staged < <(git diff --cached --name-only --diff-filter=ACMR -z)
+if [ "${#staged[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+problems=0
+
+# A conflict marker in the index is never deliberate.
+for f in "${staged[@]}"; do
+  [ -f "$f" ] || continue
+  if grep -IqE '^(<<<<<<< |>>>>>>> |=======$)' -- "$f"; then
+    echo "pre-commit: conflict marker in $f" >&2
+    problems=1
+  fi
+done
+
+# Trailing whitespace is stripped rather than reported: it is mechanical, and a
+# hook that stops you for it is friction without value. Markdown is exempt --
+# two trailing spaces there are a hard line break.
+fixed=()
+for f in "${staged[@]}"; do
+  [ -f "$f" ] || continue
+  case "$f" in
+    *.md | *.markdown) continue ;;
+  esac
+  if grep -IqE '[[:blank:]]+$' -- "$f"; then
+    sed -i -E 's/[[:blank:]]+$//' -- "$f"
+    fixed+=("$f")
+  fi
+done
+if [ "${#fixed[@]}" -gt 0 ]; then
+  git add -- "${fixed[@]}"
+  echo "pre-commit: stripped trailing whitespace and re-staged"
+  printf '  %s\n' "${fixed[@]}"
+fi
+
+# Syntax only: a shell script that does not parse cannot be tested by anything.
+for f in "${staged[@]}"; do
+  case "$f" in
+    *.sh) [ -f "$f" ] || continue
+          if ! bash -n "$f"; then problems=1; fi ;;
+  esac
+done
+
+# The repository's own fast pass (a formatter, usually). Absent in repos that
+# have nothing to format.
+if [ -x scripts/ci-local.sh ]; then
+  scripts/ci-local.sh staged || problems=1
+fi
+
+exit "$problems"

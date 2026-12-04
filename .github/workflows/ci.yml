@@ -1,0 +1,189 @@
+name: CI
+
+# A public repository's standard runners are free, so the whole gate runs on
+# every pull request and on main. Nothing here needs a self-hosted runner, a
+# secret or a reduced feature set.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+# A new push to a pull request branch supersedes the build it replaces. A run on
+# main is never cancelled, because it is the proof that main is green.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  static:
+    name: gofmt + go vet
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            screentime/go.sum
+
+      - name: Check formatting (changed files)
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # A push that creates the branch has an all-zero "before" sha, and a
+          # manual dispatch has no base at all - fall back to tracked files.
+          if [ -n "$BASE_REF" ] && ! printf '%s' "$BASE_REF" | grep -qE '^0+$'; then
+            CHANGED="$(git diff --name-only --diff-filter=ACMR "$BASE_REF" -- '*.go' || true)"
+          else
+            CHANGED="$(git ls-files '*.go')"
+          fi
+
+          if [ -z "$CHANGED" ]; then
+            echo "No changed Go files to check."
+            exit 0
+          fi
+
+          UNFORMATTED="$(printf '%s\n' "$CHANGED" | xargs gofmt -l || true)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "::error::the following files are not gofmt formatted:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+          echo "All changed Go files are gofmt formatted."
+
+      - name: go vet
+        run: |
+          go vet ./...
+          (cd screentime && go vet ./...)
+
+  test:
+    name: go test (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [".", "screentime"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            screentime/go.sum
+
+      - name: Run tests
+        working-directory: ${{ matrix.dir }}
+        run: go test -count=1 ./...
+
+  merge:
+    name: Merge PR on success
+    needs: [static, test]
+    # always() so the failure comment still runs when a job fails.
+    # Only pull requests from this repository are merged: a fork's head branch
+    # is not something this token can or should merge.
+    # Dependabot PRs run with a read-only token and are merged by
+    # dependabot-automerge.yml instead.
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # .github/no-auto-merge-paths, read from the base branch, lists the paths
+      # that are never merged automatically: gitignore syntax relative to the
+      # repository root, so `/critical` covers that directory and everything
+      # under it (`/critical/**` is not needed; `*`, `**` and `!` work too).
+      # The rules file is always protected itself, so changing what may merge
+      # always needs a person. Without the file, nothing is protected.
+      - name: Hold back protected paths
+        if: needs.static.result == 'success' && needs.test.result == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base_ref }}
+        run: |
+          set -euo pipefail
+          config=.github/no-auto-merge-paths
+
+          changed="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[].filename')"
+          [ -n "$changed" ] || exit 0
+
+          blocked=()
+          # Editing the rules is never automatic, even before the file exists: a
+          # pull request cannot widen what may merge.
+          if printf '%s\n' "$changed" | grep -Fqx -- "$config"; then
+            blocked+=("$config")
+          fi
+
+          # The rules come from the branch being merged into, never from the
+          # pull request's own head, so the change under review cannot relax them.
+          if rules="$(gh api "repos/${GITHUB_REPOSITORY}/contents/${config}?ref=${BASE}" --jq .content 2>/dev/null)"; then
+            scratch="$(mktemp -d)"
+            trap 'rm -rf "$scratch"' EXIT
+            git init -q "$scratch"
+            printf '%s' "$rules" | base64 -d > "$scratch/.gitignore"
+
+            status=0
+            matched="$(printf '%s\n' "$changed" | git -C "$scratch" check-ignore --no-index --stdin)" || status=$?
+            case "$status" in
+              0) while IFS= read -r path; do blocked+=("$path"); done <<< "$matched" ;;
+              1) ;;
+              *) echo "::error::could not apply $config (git check-ignore exited $status)"; exit 2 ;;
+            esac
+          else
+            echo "No $config on $BASE; only the rules file itself is protected."
+          fi
+
+          if [ "${#blocked[@]}" -eq 0 ]; then
+            echo "No protected path changed."
+            exit 0
+          fi
+          mapfile -t blocked < <(printf '%s\n' "${blocked[@]}" | sort -u)
+
+          paths="$(printf '%s\n' "${blocked[@]}")"
+          gh pr comment "$PR" --body "$(printf 'Auto-merge was skipped: this pull request changes a path that .github/no-auto-merge-paths protects. Merge it yourself once reviewed.\n\n%s\n' "$paths")"
+          printf '### Auto-merge held back\n\nProtected paths changed:\n\n```\n%s\n```\n' "$paths" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::the pull request changes a protected path; merge it manually."
+          exit 1
+
+      # A merge made with GITHUB_TOKEN does not trigger push workflows.
+      - name: Merge PR on success
+        if: needs.static.result == 'success' && needs.test.result == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr merge "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" --merge --delete-branch=false
+
+      - name: Comment failure on PR
+        if: needs.static.result != 'success' || needs.test.result != 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" -b "❌ Automated build failed. Please review the workflow run for details."

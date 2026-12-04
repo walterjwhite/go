@@ -1,0 +1,62 @@
+name: Build (Arch Linux)
+
+# Proves the tree still builds in the Arch Linux environment this project is
+# developed in, which ubuntu-latest does not model. The job checks and fails;
+# it never commits back to main, so what main contains is only what a person or
+# a reviewed pull request put there. Manual only, plus a weekly run to notice
+# when the container's toolchain drifts.
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CONF_LOG_LEVEL: "2"
+
+jobs:
+  build-cachyos-arch:
+    name: Build in the Arch Linux image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build the local environment image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/Dockerfile
+          push: false # Only needed on this runner, no registry required.
+          load: true # Exports the image to the local Docker daemon.
+          tags: local-archlinux-build-env:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Format and build inside the image
+        uses: addnab/docker-run-action@4f65fabd2431ebc8d299f8e5a018d79a769ae185 # v3
+        with:
+          image: local-archlinux-build-env:latest
+          options: --privileged -v ${{ github.workspace }}:/workspace -w /workspace -e CONF_LOG_LEVEL=${{ env.CONF_LOG_LEVEL }}
+          run: |
+            # The workspace is owned by the runner user, not by the container's.
+            git config --global --add safe.directory /workspace
+            format && build
+
+      # Formatting is a decision a person makes, so the job reports drift
+      # instead of committing it.
+      - name: Fail if the environment left changes behind
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "::error::the Arch Linux build changed tracked files; run 'format && build' in that image locally and commit the result."
+            exit 1
+          fi
+          echo "The Arch Linux build left the tree unchanged."

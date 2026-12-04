@@ -1,0 +1,49 @@
+name: Delete Old Workflow Runs
+
+on:
+  schedule:
+    # Runs every night at 00:00 UTC
+    - cron: '0 0 * * *'
+  # Allows manual triggering from the Actions tab
+  workflow_dispatch:
+
+jobs:
+  delete-runs:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete workflow runs older than 1 day
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          DAYS_OLD=1
+          CUTOFF_DATE=$(date -v-"${DAYS_OLD}"d +%Y-%m-%d 2>/dev/null || date -d "${DAYS_OLD} days ago" +%Y-%m-%d)
+
+          echo "Fetching workflow runs created before ${CUTOFF_DATE}..."
+
+          # Retrieve workflow run IDs older than the cutoff date
+          RUN_IDS=$(gh api -X GET "repos/${GH_REPO}/actions/runs" \
+            --paginate \
+            -f "created=<${CUTOFF_DATE}" \
+            --jq '.workflow_runs[].id')
+
+          if [ -z "$RUN_IDS" ]; then
+            echo "No workflow runs found older than ${DAYS_OLD} days."
+            exit 0
+          fi
+
+          # Count total runs to delete
+          TOTAL=$(echo "$RUN_IDS" | wc -l | tr -d ' ')
+          echo "Found ${TOTAL} run(s) to delete."
+
+          # Iterate and delete each run
+          COUNT=0
+          for RUN_ID in $RUN_IDS; do
+            COUNT=$((COUNT + 1))
+            echo "Deleting run ${COUNT}/${TOTAL} (ID: ${RUN_ID})..."
+            gh api -X DELETE "repos/${GH_REPO}/actions/runs/${RUN_ID}" --silent
+          done
+
+          echo "Cleanup complete!"

@@ -1,0 +1,64 @@
+name: Dependabot Auto-Merge
+
+# Dependabot PRs get a read-only GITHUB_TOKEN, so pr.yml cannot merge them.
+# This workflow runs on its own schedule (and after PR builds finish) with a
+# normal token, and merges Dependabot PRs only once every check has passed.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_run:
+    workflows: ["PR Build and Auto-Merge"]
+    types: [completed]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+
+jobs:
+  merge_dependabot_prs:
+    name: Merge green Dependabot PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Merge Dependabot PRs with passing checks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          prs="$(gh pr list --repo "${{ github.repository }}" \
+            --author "app/dependabot" --state open \
+            --json number --jq '.[].number')"
+
+          if [ -z "$prs" ]; then
+            echo "No open Dependabot PRs."
+            exit 0
+          fi
+
+          for pr in $prs; do
+            echo "=== PR #$pr ==="
+
+            # statusCheckRollup: every check must be completed and successful.
+            state="$(gh pr view "$pr" --repo "${{ github.repository }}" \
+              --json statusCheckRollup \
+              --jq '[.statusCheckRollup[]? | .conclusion // .state // ""]
+                    | if length == 0 then "none"
+                      elif any(. == "FAILURE" or . == "ERROR" or . == "fail" or . == "pending" or . == "PENDING" or . == "EXPECTED" or . == "QUEUED" or . == "IN_PROGRESS" or . == "")
+                      then "not-ready" else "green" end')"
+
+            case "$state" in
+              green)
+                gh pr merge "$pr" --repo "${{ github.repository }}" --merge --delete-branch
+                echo "Merged PR #$pr."
+                ;;
+              none)
+                echo "No checks reported yet; skipping."
+                ;;
+              *)
+                echo "Checks not all passing yet; skipping."
+                ;;
+            esac
+          done

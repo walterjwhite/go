@@ -1,0 +1,11 @@
+*.out
+coverage.html
+target
+*.log
+
+**/*.vlog
+**/*.sqlite
+*.db
+
+# built binaries
+/screentime/screentime

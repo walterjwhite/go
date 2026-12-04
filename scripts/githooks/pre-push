@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# git pre-push hook: refuse a push straight to the integration branch, then
+# hand the verification to CI instead of running it here.
+#
+# The guard is instant and stays local: policy is worth blocking on. The checks
+# are not - `scripts/ci-local.sh full` takes minutes, and on a machine that also
+# runs inference those minutes cost the memory something else needed. So
+# `git-ci detach` (a Home Manager command from ~/.data/configuration) starts the
+# run on the repository's GitHub runner and the verdict arrives as a desktop
+# notification, while the push returns in a second.
+#
+#   scripts/githooks/protected-branches   branches a push may not target
+#   git-ci detach                         push verification in the background
+#
+# A protected-branches file that is empty or absent means the repository is
+# worked on directly (career, nixos), so only the CI part runs.
+#
+#   git push --no-verify      skip it once
+#   SKIP_LOCAL_CHECKS=1       skip it once
+#   PROTECTED_PUSH_ALLOW=1    let a push to a protected branch through
+#   GIT_CI_SYNC=1             run the checks here, before the push (the old way)
+set -euo pipefail
+
+if [ "${SKIP_LOCAL_CHECKS:-0}" = 1 ]; then
+  echo "pre-push: skipped (SKIP_LOCAL_CHECKS=1)"
+  exit 0
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+protected=()
+if [ -f scripts/githooks/protected-branches ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      '' | '#'*) continue ;;
+    esac
+    protected+=("${line//[[:blank:]]/}")
+  done < scripts/githooks/protected-branches
+fi
+
+# git feeds the hook one line per ref: <local ref> <local sha> <remote ref> <remote sha>.
+blocked=""
+if [ "${#protected[@]}" -gt 0 ]; then
+  while read -r _local_ref _local_sha remote_ref _remote_sha; do
+    [ -n "${remote_ref:-}" ] || continue
+    name="${remote_ref#refs/heads/}"
+    for branch in "${protected[@]}"; do
+      if [ "$name" = "$branch" ]; then
+        blocked="$name"
+        break 2
+      fi
+    done
+  done
+fi
+
+if [ -n "$blocked" ] && [ "${PROTECTED_PUSH_ALLOW:-0}" != 1 ]; then
+  cat >&2 <<EOF
+pre-push: refusing to push to '$blocked' - it only takes pull requests.
+
+  git push -u origin HEAD                 # push your feature branch
+  gh pr create --fill --base '$blocked'   # CI builds it; pr.yml merges it
+
+To push there on purpose:
+
+  PROTECTED_PUSH_ALLOW=1 git push
+EOF
+  exit 1
+fi
+
+if command -v git-ci >/dev/null 2>&1; then
+  exec git-ci detach "$(git branch --show-current)"
+fi
+
+# No git-ci (the Home Manager configuration in ~/.data/configuration installs
+# it): the checks still have to happen somewhere.
+if [ -x scripts/ci-local.sh ]; then
+  scripts/ci-local.sh full
+fi
