@@ -26,8 +26,10 @@ updates:
           - "minor"
           - "patch"
 
+  # The only Dockerfile is .github/Dockerfile; Dependabot reports
+  # dependency_file_not_found for a directory that does not contain one.
   - package-ecosystem: "docker"
-    directory: "/"
+    directory: "/.github"
     schedule:
       interval: "weekly"
       day: "monday"
