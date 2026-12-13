@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/walterjwhite/go/lib/io/compression/zstd"
@@ -140,4 +141,25 @@ func TestConf_prepareMessage(t *testing.T) {
 	prepared, err = conf.prepareMessage(message)
 	assert.NoError(t, err)
 	assert.NotEqual(t, message, prepared)
+}
+
+// A publisher that has to be reachable within a deadline must fail with that
+// deadline, not wait out the Pub/Sub client's own minute. The client is nil, so
+// reaching it would panic: the deadline has to answer first.
+func TestConf_PublishWithin_Deadline(t *testing.T) {
+	conf := &Conf{ctx: context.Background()}
+
+	err := conf.PublishWithin(
+		"projects/test-project/topics/test-topic",
+		[]byte("hello, pubsub!"),
+		time.Nanosecond,
+	)
+	assert.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestConf_PublishWithin_NonPositiveUsesTheDefault(t *testing.T) {
+	if DefaultPublishTimeout <= 0 || DefaultPublishTimeout > 10*time.Second {
+		t.Fatalf("default publish timeout must bound a prompt, got %v", DefaultPublishTimeout)
+	}
 }

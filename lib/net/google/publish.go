@@ -2,20 +2,52 @@ package google
 
 import (
 	"cloud.google.com/go/pubsub/v2"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/rs/zerolog/log"
 	"github.com/walterjwhite/go/lib/io/compression/zstd"
+	"time"
 )
 
 // MaxMessageSize defines the maximum allowed message size (10MB - Google Cloud Pub/Sub limit)
 const MaxMessageSize = 10 * 1024 * 1024
 
+// DefaultPublishTimeout bounds a publish that names no timeout of its own. A
+// notification is worth seconds, not minutes: the Pub/Sub publisher retries a
+// flush for up to a minute, and a caller on a shell prompt or an agent's Stop
+// hook pays that wait in the foreground.
+const DefaultPublishTimeout = 5 * time.Second
+
 func (c *Conf) Publish(topicName string, message []byte) error {
+	return c.publishWith(c.ctx, topicName, message)
+}
+
+// PublishWithin publishes with a deadline of its own, so a slow or unreachable
+// Pub/Sub costs that much and no more. A non-positive timeout means
+// DefaultPublishTimeout.
+func (c *Conf) PublishWithin(
+	topicName string,
+	message []byte,
+	timeout time.Duration,
+) error {
+	if timeout <= 0 {
+		timeout = DefaultPublishTimeout
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	defer cancel()
+	return c.publishWith(ctx, topicName, message)
+}
+
+func (c *Conf) publishWith(
+	ctx context.Context,
+	topicName string,
+	message []byte,
+) error {
 	select {
-	case <-c.ctx.Done():
-		return c.ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	default:
 	}
 
@@ -29,8 +61,8 @@ func (c *Conf) Publish(topicName string, message []byte) error {
 	publisher := c.client.Publisher(topicName)
 	defer publisher.Stop()
 
-	publishResult := publisher.Publish(c.ctx, &pubsub.Message{Data: encrypted})
-	id, err := publishResult.Get(c.ctx)
+	publishResult := publisher.Publish(ctx, &pubsub.Message{Data: encrypted})
+	id, err := publishResult.Get(ctx)
 	if err != nil {
 		return err
 	}
